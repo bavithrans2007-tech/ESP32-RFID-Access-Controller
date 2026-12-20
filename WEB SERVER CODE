@@ -1,0 +1,292 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <SPI.h>
+#include <MFRC522.h>
+
+const char* ssid = "YOUR_WIFI_NAME";
+const char* pass = "YOUR_WIFI_PASSWORD";
+const char* apSsid = "RFID-Access";
+const char* apPass = "12345678";
+
+#define RFID_SS_PIN 5
+#define RFID_RST_PIN 22
+#define GREEN_LED_PIN 26
+#define RED_LED_PIN 27
+#define BUZZER_PIN 25
+
+const unsigned long RESULT_HOLD_MS = 3000;
+const int LOG_SIZE = 10;
+
+struct AuthorizedCard {
+  const char* uid;
+  const char* name;
+};
+
+AuthorizedCard authorizedCards[] = {
+  {"A1B2C3D4", "Praveen"},
+  {"11223344", "Staff 1"},
+  {"55667788", "Staff 2"}
+};
+
+const int authorizedCount = sizeof(authorizedCards) / sizeof(authorizedCards[0]);
+
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RFID Access Control</title>
+<style>
+body{font-family:Arial,sans-serif;background:#10151c;color:#fff;margin:0;padding:16px;text-align:center}
+h1{font-size:20px;margin:8px 0 16px}
+#box{max-width:520px;margin:0 auto;border-radius:16px;padding:36px 12px;font-size:28px;font-weight:bold;background:#444;transition:background .3s}
+#box.granted{background:#1e9e4a}
+#box.denied{background:#d32f2f}
+#card{margin:16px 0;font-size:18px;color:#cfd8dc}
+#log{max-width:520px;margin:0 auto;text-align:left;background:#1b232d;border-radius:12px;padding:12px;font-family:monospace;font-size:14px}
+#log div{padding:3px 0;border-bottom:1px solid #2a3542}
+</style>
+</head>
+<body>
+<h1>RFID Access Control</h1>
+<div id="box">CONNECTING...</div>
+<div id="card">-</div>
+<div id="log"></div>
+<script>
+async function update(){
+  var box=document.getElementById('box');
+  try{
+    var r=await fetch('/status',{cache:'no-store'});
+    var d=await r.json();
+    box.textContent=d.status;
+    box.className=d.state;
+    document.getElementById('card').textContent=d.card;
+    document.getElementById('log').innerHTML=d.log.map(function(l){return '<div>'+l+'</div>';}).join('');
+  }catch(e){
+    box.textContent='DISCONNECTED';
+    box.className='';
+  }
+}
+setInterval(update,1000);
+update();
+</script>
+</body>
+</html>
+)rawliteral";
+
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
+WebServer server(80);
+
+String lastStatus = "READY - SCAN CARD";
+String lastState = "ready";
+String lastCard = "-";
+String logLines[LOG_SIZE];
+int logCount = 0;
+bool resultActive = false;
+unsigned long resultUntil = 0;
+
+void beep(int times, int onMs, int offMs) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(onMs);
+    digitalWrite(BUZZER_PIN, LOW);
+    if (i < times - 1) {
+      delay(offMs);
+    }
+  }
+}
+
+String stamp() {
+  return "[" + String(millis() / 1000) + "s] ";
+}
+
+void addLog(const String& line) {
+  if (logCount < LOG_SIZE) {
+    logCount++;
+  }
+  for (int i = logCount - 1; i > 0; i--) {
+    logLines[i] = logLines[i - 1];
+  }
+  logLines[0] = line;
+}
+
+String readUID() {
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) {
+      uid += "0";
+    }
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+  uid.toUpperCase();
+  return uid;
+}
+
+int findCard(const String& uid) {
+  for (int i = 0; i < authorizedCount; i++) {
+    if (uid.equals(authorizedCards[i].uid)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void showReady() {
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+  lastStatus = "READY - SCAN CARD";
+  lastState = "ready";
+}
+
+void grantAccess(const String& uid, const char* name) {
+  digitalWrite(GREEN_LED_PIN, HIGH);
+  digitalWrite(RED_LED_PIN, LOW);
+
+  lastStatus = "ACCESS GRANTED";
+  lastState = "granted";
+  lastCard = String(name) + " | " + uid;
+  addLog(stamp() + "GRANTED - " + name + " - " + uid);
+
+  Serial.print("ACCESS GRANTED: ");
+  Serial.print(name);
+  Serial.print(" (");
+  Serial.print(uid);
+  Serial.println(")");
+
+  beep(1, 200, 0);
+
+  resultActive = true;
+  resultUntil = millis() + RESULT_HOLD_MS;
+}
+
+void denyAccess(const String& uid) {
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, HIGH);
+
+  lastStatus = "ACCESS DENIED";
+  lastState = "denied";
+  lastCard = "Unknown | " + uid;
+  addLog(stamp() + "DENIED - Unknown - " + uid);
+
+  Serial.print("ACCESS DENIED: ");
+  Serial.println(uid);
+
+  beep(3, 150, 100);
+
+  resultActive = true;
+  resultUntil = millis() + RESULT_HOLD_MS;
+}
+
+void handleRoot() {
+  server.send(200, "text/html", PAGE);
+}
+
+void handleStatus() {
+  String json = "{\"status\":\"" + lastStatus + "\",\"state\":\"" + lastState + "\",\"card\":\"" + lastCard + "\",\"log\":[";
+  for (int i = 0; i < logCount; i++) {
+    if (i > 0) {
+      json += ",";
+    }
+    json += "\"" + logLines[i] + "\"";
+  }
+  json += "]}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
+}
+
+void handleNotFound() {
+  server.send(404, "text/plain", "Not found");
+}
+
+void connectNetwork() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, pass);
+  Serial.print("Connecting to WiFi");
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Open in browser: http://");
+    Serial.println(WiFi.localIP());
+  } else {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(apSsid, apPass);
+    Serial.print("WiFi failed. Hotspot started. Connect to ");
+    Serial.print(apSsid);
+    Serial.print(" (password ");
+    Serial.print(apPass);
+    Serial.println(")");
+    Serial.print("Open in browser: http://");
+    Serial.println(WiFi.softAPIP());
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  pinMode(RED_LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  SPI.begin();
+  rfid.PCD_Init();
+
+  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  if (version == 0x00 || version == 0xFF) {
+    Serial.println("RC522 not detected. Check wiring.");
+  } else {
+    Serial.print("RC522 detected. Firmware version: 0x");
+    Serial.println(version, HEX);
+  }
+
+  connectNetwork();
+
+  if (MDNS.begin("rfid")) {
+    Serial.println("Or open: http://rfid.local");
+  }
+
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.onNotFound(handleNotFound);
+  server.begin();
+
+  Serial.println("Web server started. Scan a card.");
+}
+
+void loop() {
+  server.handleClient();
+
+  if (resultActive && millis() > resultUntil) {
+    resultActive = false;
+    showReady();
+  }
+
+  if (!rfid.PICC_IsNewCardPresent()) {
+    return;
+  }
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  String uid = readUID();
+  int index = findCard(uid);
+
+  if (index >= 0) {
+    grantAccess(uid, authorizedCards[index].name);
+  } else {
+    denyAccess(uid);
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
