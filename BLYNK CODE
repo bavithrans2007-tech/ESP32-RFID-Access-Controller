@@ -1,0 +1,195 @@
+#define BLYNK_TEMPLATE_ID "TMPL_REPLACE_ME"
+#define BLYNK_TEMPLATE_NAME "RFID Access Control"
+#define BLYNK_AUTH_TOKEN "REPLACE_WITH_YOUR_TOKEN"
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+#include <SPI.h>
+#include <MFRC522.h>
+
+char ssid[] = "YOUR_WIFI_NAME";
+char pass[] = "YOUR_WIFI_PASSWORD";
+
+#define RFID_SS_PIN 5
+#define RFID_RST_PIN 22
+#define GREEN_LED_PIN 26
+#define RED_LED_PIN 27
+#define BUZZER_PIN 25
+
+#define VPIN_STATUS V0
+#define VPIN_CARD_INFO V1
+#define VPIN_GRANTED_LED V2
+#define VPIN_DENIED_LED V3
+#define VPIN_LOG V4
+
+const unsigned long RESULT_HOLD_MS = 3000;
+
+struct AuthorizedCard {
+  const char* uid;
+  const char* name;
+};
+
+AuthorizedCard authorizedCards[] = {
+  {"A1B2C3D4", "Praveen"},
+  {"11223344", "Staff 1"},
+  {"55667788", "Staff 2"}
+};
+
+const int authorizedCount = sizeof(authorizedCards) / sizeof(authorizedCards[0]);
+
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
+WidgetTerminal terminal(VPIN_LOG);
+
+bool resultActive = false;
+unsigned long resultUntil = 0;
+
+void beep(int times, int onMs, int offMs) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(onMs);
+    digitalWrite(BUZZER_PIN, LOW);
+    if (i < times - 1) {
+      delay(offMs);
+    }
+  }
+}
+
+String readUID() {
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) {
+      uid += "0";
+    }
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+  uid.toUpperCase();
+  return uid;
+}
+
+int findCard(const String& uid) {
+  for (int i = 0; i < authorizedCount; i++) {
+    if (uid.equals(authorizedCards[i].uid)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void showReady() {
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+  Blynk.virtualWrite(VPIN_STATUS, "READY - SCAN CARD");
+  Blynk.virtualWrite(VPIN_GRANTED_LED, 0);
+  Blynk.virtualWrite(VPIN_DENIED_LED, 0);
+}
+
+void grantAccess(const String& uid, const char* name) {
+  digitalWrite(GREEN_LED_PIN, HIGH);
+  digitalWrite(RED_LED_PIN, LOW);
+
+  Serial.print("ACCESS GRANTED: ");
+  Serial.print(name);
+  Serial.print(" (");
+  Serial.print(uid);
+  Serial.println(")");
+
+  Blynk.virtualWrite(VPIN_STATUS, "ACCESS GRANTED");
+  Blynk.virtualWrite(VPIN_CARD_INFO, String(name) + " | " + uid);
+  Blynk.virtualWrite(VPIN_GRANTED_LED, 255);
+  Blynk.virtualWrite(VPIN_DENIED_LED, 0);
+
+  terminal.print("GRANTED - ");
+  terminal.print(name);
+  terminal.print(" - ");
+  terminal.println(uid);
+  terminal.flush();
+
+  beep(1, 200, 0);
+
+  resultActive = true;
+  resultUntil = millis() + RESULT_HOLD_MS;
+}
+
+void denyAccess(const String& uid) {
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, HIGH);
+
+  Serial.print("ACCESS DENIED: ");
+  Serial.println(uid);
+
+  Blynk.virtualWrite(VPIN_STATUS, "ACCESS DENIED");
+  Blynk.virtualWrite(VPIN_CARD_INFO, "Unknown | " + uid);
+  Blynk.virtualWrite(VPIN_GRANTED_LED, 0);
+  Blynk.virtualWrite(VPIN_DENIED_LED, 255);
+
+  terminal.print("DENIED - Unknown - ");
+  terminal.println(uid);
+  terminal.flush();
+
+  Blynk.logEvent("access_denied", ("Unauthorized card: " + uid).c_str());
+
+  beep(3, 150, 100);
+
+  resultActive = true;
+  resultUntil = millis() + RESULT_HOLD_MS;
+}
+
+BLYNK_CONNECTED() {
+  showReady();
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  pinMode(RED_LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  SPI.begin();
+  rfid.PCD_Init();
+
+  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  if (version == 0x00 || version == 0xFF) {
+    Serial.println("RC522 not detected. Check wiring.");
+  } else {
+    Serial.print("RC522 detected. Firmware version: 0x");
+    Serial.println(version, HEX);
+  }
+
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  Serial.println("System ready. Scan a card.");
+}
+
+void loop() {
+  Blynk.run();
+
+  if (resultActive && millis() > resultUntil) {
+    resultActive = false;
+    showReady();
+  }
+
+  if (!rfid.PICC_IsNewCardPresent()) {
+    return;
+  }
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  String uid = readUID();
+  int index = findCard(uid);
+
+  if (index >= 0) {
+    grantAccess(uid, authorizedCards[index].name);
+  } else {
+    denyAccess(uid);
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
